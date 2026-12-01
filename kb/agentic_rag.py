@@ -84,8 +84,32 @@ def _context(evidence: dict[str, dict]) -> str:
 def judge(question: str, evidence: dict[str, dict], history: list[dict]) -> dict:
     """Ask the fast model for a sufficiency verdict + next action. Always returns a dict with
     keys sufficient (bool), missing (str), action (str), arg (str)."""
-    # Part 3 — TODO: build the prompt (question, evidence, previous actions), call llm.chat with
-    raise NotImplementedError("TODO(Part 3): build the prompt (question, evidence, previous actions), call llm.chat with")
+    slugs = list(dict.fromkeys(e["slug"] for e in evidence.values()))
+    past = "\n".join(f"- {h.get('action')}({h.get('arg', '')})" for h in history) or "- (none)"
+    prompt = (f"Question: {question}\n\n"
+              f"Evidence collected so far:\n{_context(evidence) or '(none)'}\n\n"
+              f"Pages already in the evidence: {', '.join(slugs) or '(none)'}\n"
+              f"Previous actions (do NOT repeat any of them):\n{past}\n\n"
+              "Reply with the JSON object only.")
+    raw = llm.chat(prompt, system=JUDGE_SYSTEM, tier="fast", max_tokens=300)
+    data = llm.parse_json(raw, default={})
+    if not isinstance(data, dict):
+        data = {}
+    # Safe fallback: an unparseable verdict means "answer with what we have" (never crash, never loop).
+    sufficient = data.get("sufficient", False)
+    if isinstance(sufficient, str):
+        sufficient = sufficient.strip().lower() in ("true", "yes", "1")
+    sufficient = bool(sufficient)
+    action = str(data.get("action") or "answer").strip().lower()
+    arg = data.get("arg")
+    arg = "" if arg is None else str(arg).strip()
+    if action not in TOOLS:
+        action = "answer"
+    if sufficient or not arg:
+        action = "answer"
+    if action == "answer":
+        arg = ""
+    return {"sufficient": sufficient, "missing": str(data.get("missing") or ""), "action": action, "arg": arg}
 
 
 def answer(question: str, max_steps: int = 4) -> dict:
@@ -98,15 +122,40 @@ def answer(question: str, max_steps: int = 4) -> dict:
     3. generate(question, context). Record whether the last verdict was sufficient: that is the
        signal for *selective generation* (you may abstain when it is False).
     """
-    # Part 3 — TODO: implement the loop described above
-    raise NotImplementedError("TODO(Part 3): implement the loop described above")
+    evidence: dict[str, dict] = {it["id"]: it for it in tool_search(question)}
+    trace: list[dict] = []
+    stop = "max_steps"
+    for _ in range(max_steps):
+        verdict = judge(question, evidence, trace)
+        trace.append(verdict)
+        if verdict["action"] == "answer":
+            stop = "sufficient" if verdict["sufficient"] else "judge_answer"
+            break
+        try:
+            found = TOOLS[verdict["action"]](verdict["arg"])
+        except Exception:                      # a broken tool call counts as "nothing new"
+            found = []
+        new = [it for it in found if it["id"] not in evidence]
+        verdict["added"] = [it["id"] for it in new]
+        if not new:
+            stop = "stuck"
+            break
+        evidence.update({it["id"]: it for it in new})
+    context = _context(evidence)
+    last = trace[-1] if trace else {"sufficient": False}
+    return {"answer": generate(question, context),
+            "pages": list(dict.fromkeys(e["slug"] for e in evidence.values())),
+            "steps": len(trace), "sufficient": bool(last["sufficient"]), "stop": stop,
+            "trace": trace, "context_tokens": llm.approx_tokens(context)}
 
 
 if __name__ == "__main__":
     q = " ".join(sys.argv[1:]) or "Can I use the 3D view together with map mode?"
     out = answer(q)
     for i, t in enumerate(out["trace"], 1):
-        print(f"step {i}: sufficient={t['sufficient']} -> {t['action']}({t['arg']})  missing: {t['missing'][:80]}")
+        print(f"step {i}: sufficient={t['sufficient']} -> {t['action']}({t['arg']})  "
+              f"added={len(t.get('added', []))}  missing: {t['missing'][:80]}")
+    print("stop:", out["stop"])
     print("\n" + out["answer"])
     print("\npages:", ", ".join(out["pages"]))
     print(json.dumps({k: out[k] for k in ("steps", "sufficient", "context_tokens")}))
